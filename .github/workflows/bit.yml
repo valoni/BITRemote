@@ -1,4 +1,4 @@
-name: BIT Remote Windows x64 v5
+name: BIT Remote Windows x64 v7
 run-name: BIT Remote • ${{ inputs.server_ip }} • Run ${{ github.run_number }}
 env:
   SCITER_RUST_VERSION: '1.75'
@@ -10,8 +10,10 @@ env:
   VCPKG_BINARY_SOURCES: clear;default,readwrite
 jobs:
   generate-bridge:
+    if: ${{ !inputs.reuse_run6 }}
     uses: ./.github/workflows/bridge.yml
   build-RustDeskTempTopMostWindow:
+    if: ${{ !inputs.reuse_run6 }}
     uses: ./.github/workflows/third-party-RustDeskTempTopMostWindow.yml
     with:
       upload-artifact: true
@@ -22,6 +24,7 @@ jobs:
     strategy:
       fail-fast: false
   build-for-windows-flutter:
+    if: ${{ !inputs.reuse_run6 }}
     name: BITRemote${{ matrix.role }}
     needs:
     - build-RustDeskTempTopMostWindow
@@ -95,10 +98,161 @@ jobs:
             replace(prefix+'Default::default();',prefix+'RwLock::new(HashMap::from(['+pairs+']));')
         settings('HARD_SETTINGS',{'conn-type':role})
         settings('OVERWRITE_SETTINGS',{'custom-rendezvous-server':ip+':21116','relay-server':ip+':21117','key':key})
-        settings('DEFAULT_SETTINGS',{'enable-clipboard':'Y','enable-file-transfer':'Y'})
+        defaults={'enable-clipboard':'Y','enable-file-transfer':'Y'}
+        if role=='incoming':
+            defaults.update({'approve-mode':'password','verification-method':'use-permanent-password'})
+        settings('DEFAULT_SETTINGS',defaults)
         settings('DEFAULT_DISPLAY_SETTINGS',{'enable-file-copy-paste':'Y'})
         replace('&["rs-ny.rustdesk.com"]',f'&["{ip}"]')
         p.write_text(s,encoding='utf-8')
+        if role=='outgoing':
+            page=Path('flutter/lib/desktop/pages/connection_page.dart')
+            ui=page.read_text(encoding='utf-8')
+            anchor='  @override\n  Widget build(BuildContext context) {\n    final isOutgoingOnly = bind.isOutgoingOnly();\n'
+            if ui.count(anchor)!=1: fail('Unexpected Viewer layout')
+            wrapper=r'''  bool? _showHosts;
+
+          @override
+          Widget build(BuildContext context) {
+            if (!bind.isOutgoingOnly()) return _normalPage(context);
+            return LayoutBuilder(builder: (context, bounds) {
+              final visible = _showHosts ?? bounds.maxWidth >= 840;
+              final overlay = bounds.maxWidth < 840;
+              final panel = SizedBox(width: min(255.0, bounds.maxWidth), child: const _BitHosts());
+              return Column(children: [
+                Align(alignment: Alignment.centerLeft, child: TextButton.icon(
+                  icon: Icon(visible ? Icons.chevron_left : Icons.list),
+                  label: Text(visible ? 'Hide connections' : 'Show connections'),
+                  onPressed: () => setState(() { _showHosts = !visible; }),
+                )),
+                Expanded(child: Stack(fit: StackFit.expand, children: [
+                  Padding(padding: EdgeInsets.only(left: visible && !overlay ? 256.0 : 0.0),
+                    child: _normalPage(context)),
+                  if (visible && overlay) GestureDetector(onTap: () => setState(() { _showHosts = false; }),
+                    child: Container(color: Colors.black26)),
+                  if (visible) Positioned(left: 0, top: 0, bottom: 0, child: panel),
+                ])),
+              ]);
+            });
+          }
+
+          Widget _normalPage(BuildContext context) {
+            final isOutgoingOnly = bind.isOutgoingOnly();
+        '''
+            sidebar=r'''
+        class _BitHosts extends StatefulWidget {
+          const _BitHosts();
+          @override
+          State<_BitHosts> createState() => _BitHostsState();
+        }
+
+        class _BitHostsState extends State<_BitHosts> {
+          static const storage = 'bit-hosts-__SERVER__';
+          Map<String,String> saved = {};
+          String query = '';
+          bool damaged = false;
+
+          @override
+          void initState() {
+            super.initState();
+            final raw = bind.mainGetLocalOption(key: storage);
+            if (raw.isNotEmpty) {
+              try {
+                saved = Map<String,String>.from(jsonDecode(raw));
+              } catch (_) {
+                damaged = true;
+              }
+            }
+            bind.mainLoadRecentPeers();
+          }
+
+          Future<void> edit([String old = '', String label = '']) async {
+            var name = label;
+            var id = old;
+            String? error;
+            final action = await showDialog<String>(
+              context: context,
+              builder: (dialog) => StatefulBuilder(builder: (ctx, update) =>
+                AlertDialog(
+                  title: Text(saved.containsKey(old) ? 'Edit host' : 'Save host'),
+                  content: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
+                    TextFormField(initialValue: label, autofocus: true, maxLength: 80,
+                      decoration: const InputDecoration(labelText: 'Host name', hintText: 'ABC Market - POS 01'),
+                      onChanged: (v) => name = v.trim()),
+                    TextFormField(initialValue: old, readOnly: old.isNotEmpty,
+                      decoration: InputDecoration(labelText: 'RustDesk ID', errorText: error),
+                      onChanged: (v) => id = v.replaceAll(RegExp(r'\s+'), '')),
+                  ])),
+                  actions: [
+                    if (saved.containsKey(old))
+                      TextButton(onPressed: () => Navigator.pop(dialog,'remove'), child: const Text('Remove from saved')),
+                    TextButton(onPressed: () => Navigator.pop(dialog), child: const Text('Cancel')),
+                    ElevatedButton(onPressed: () {
+                      if (name.trim().isEmpty || !RegExp(r'^[0-9]+$').hasMatch(id)) {
+                        update(() { error = 'Enter a name and numeric ID'; });
+                      } else if (old.isEmpty && saved.containsKey(id)) {
+                        update(() { error = 'ID already saved. Edit the existing entry.'; });
+                      } else {
+                        Navigator.pop(dialog,'save');
+                      }
+                    }, child: const Text('Save')),
+                  ],
+                )));
+            if (action == null || !mounted) return;
+            final next = Map<String,String>.of(saved);
+            if (action == 'remove') {
+              next.remove(old);
+            } else {
+              next[id] = name.trim();
+            }
+            await bind.mainSetLocalOption(key: storage, value: jsonEncode(next));
+            if (mounted) setState(() { saved = next; });
+          }
+
+          @override
+          Widget build(BuildContext context) {
+            if (damaged) return const Center(child: Text('Could not read saved hosts.'));
+            return Material(color: Theme.of(context).colorScheme.surface, child: Column(children: [
+              Row(children: [
+                const SizedBox(width: 12),
+                const Expanded(child: Text('Connections', style: TextStyle(fontWeight: FontWeight.bold))),
+                IconButton(tooltip: 'Add host', onPressed: () => edit(), icon: const Icon(Icons.add)),
+              ]),
+              Padding(padding: const EdgeInsets.symmetric(horizontal: 8), child: TextField(
+                decoration: const InputDecoration(isDense: true, hintText: 'Name or ID', prefixIcon: Icon(Icons.search)),
+                onChanged: (v) => setState(() { query = v.trim().toLowerCase(); }),
+              )),
+              Expanded(child: AnimatedBuilder(animation: gFFI.recentPeersModel, builder: (ctx, _) {
+                final hosts = Map<String,String>.fromEntries(saved.entries.toList()
+                  ..sort((a,b) => a.value.toLowerCase().compareTo(b.value.toLowerCase())));
+                for (final peer in gFFI.recentPeersModel.peers) {
+                  if (!RegExp(r'^[0-9]+$').hasMatch(peer.id)) continue;
+                  hosts.putIfAbsent(peer.id, () => peer.alias.isNotEmpty ? peer.alias :
+                    (peer.hostname.isNotEmpty ? peer.hostname : 'Recent host'));
+                }
+                final rows = hosts.entries.where((e) => e.key.contains(query) ||
+                  e.value.toLowerCase().contains(query)).toList();
+                if (rows.isEmpty) return Center(child: Text(query.isEmpty ? 'Use + to add a host' : 'No matches'));
+                return ListView.builder(itemCount: rows.length, itemBuilder: (ctx,i) {
+                  final row = rows[i];
+                  final pinned = saved.containsKey(row.key);
+                  return ListTile(
+                    dense: true,
+                    contentPadding: const EdgeInsets.only(left: 12),
+                    title: Tooltip(message: row.value, child: Text(row.value, maxLines: 1, overflow: TextOverflow.ellipsis)),
+                    subtitle: Text(row.key),
+                    trailing: IconButton(icon: Icon(pinned ? Icons.edit_outlined : Icons.add_circle_outline,size: 18),
+                      tooltip: pinned ? 'Edit host' : 'Save host',
+                      onPressed: () => edit(row.key,row.value)),
+                    onTap: () => connect(context,row.key),
+                  );
+                });
+              })),
+            ]));
+          }
+        }
+        '''
+            page.write_text(ui.replace(anchor,wrapper)+sidebar.replace('__SERVER__',ip),encoding='utf-8')
     - name: Restore bridge files
       uses: actions/download-artifact@v4
       with:
@@ -140,6 +294,10 @@ jobs:
         Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile $zip
         Expand-Archive -LiteralPath $zip -DestinationPath $dest -Force
         if (!(Test-Path "$dest/flutter_windows.dll")) { throw 'Missing Windows Flutter engine' }
+    - name: Check Viewer sidebar Dart syntax
+      if: matrix.role == 'Viewer'
+      shell: pwsh
+      run: dart format --output=none flutter/lib/desktop/pages/connection_page.dart
     - name: Apply RustDesk Flutter patch
       shell: pwsh
       run: |
@@ -270,6 +428,75 @@ jobs:
         name: BITRemote${{ matrix.role }}-${{ inputs.server_ip }}-run${{ github.run_number }}
         path: SignOutput/
         if-no-files-found: error
+  release:
+    name: Publish Windows release
+    needs: [build-for-windows-flutter]
+    if: >-
+      ${{ always() && !cancelled() && inputs.publish &&
+      ((inputs.reuse_run6 && needs.build-for-windows-flutter.result == 'skipped') ||
+      (!inputs.reuse_run6 && needs.build-for-windows-flutter.result == 'success')) }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    concurrency: bitremote-publish
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION_INPUT: ${{ inputs.release_version }}
+      REUSE: ${{ inputs.reuse_run6 }}
+      PRE: ${{ inputs.prerelease }}
+      SERVER: ${{ inputs.server_ip }}
+    steps:
+      - name: Download both packages and verify checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=${VERSION_INPUT:-1.0.$GITHUB_RUN_NUMBER}
+          [[ "$version" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Use version 1.0.0 or leave blank"; exit 1; }
+          tag="v${version#v}"
+          run=$GITHUB_RUN_ID
+          number=$GITHUB_RUN_NUMBER
+          commit=$GITHUB_SHA
+          if [[ "$REUSE" == true ]]; then
+            run=50362799634
+            number=6
+            SERVER=26.83.239.131
+            commit=9184589ec88810f8664f5eb37530fa155506847d
+          fi
+          [[ "$SERVER" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if gh release view "$tag" >/dev/null 2>&1 || gh api "repos/$GH_REPO/git/ref/tags/$tag" >/dev/null 2>&1; then
+            echo "::error::Tag $tag already exists. Choose a new version."
+            exit 1
+          fi
+          mkdir out
+          for role in Host Viewer; do
+            gh run download "$run" -n "BITRemote$role-$SERVER-run$number" -D "$role"
+            for ext in exe msi; do
+              file="BITRemote$role-x64.$ext"
+              test -s "$role/$file" && test ! -L "$role/$file" || exit 1
+              hash=$(sha256sum "$role/$file" | cut -d' ' -f1)
+              tr -d '\r' < "$role/SHA256.txt" | grep -Fxi "$hash  $file" || { echo "::error::Checksum mismatch for $file"; exit 1; }
+              cp "$role/$file" out/
+            done
+          done
+          (cd out && sha256sum *.exe *.msi > SHA256.txt && sha256sum -c SHA256.txt)
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "TARGET=$commit" >> "$GITHUB_ENV"
+          cat > notes.md <<NOTES
+          Windows x64 Host and Viewer for $SERVER. Built in [run #$number]($GITHUB_SERVER_URL/$GH_REPO/actions/runs/$run).
+          These packages are unsigned. Verify SHA256.txt before installation.
+          Based on [RustDesk 1.4.5](https://github.com/rustdesk/rustdesk/tree/998b75856da4199ac009ce4135b4fba1b48099e6) under AGPL-3.0.
+          [Build scripts and role patches]($GITHUB_SERVER_URL/$GH_REPO/tree/$commit/.github/workflows).
+          NOTES
+      - name: Upload all assets before publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          flags=(--latest)
+          if [[ "$PRE" == true ]]; then flags=(--prerelease --latest=false); fi
+          gh release create "$TAG" out/* --target "$TARGET" --title "BITRemote $TAG" --notes-file notes.md "${flags[@]}"
+          gh release view "$TAG" --json url --jq .url >> "$GITHUB_STEP_SUMMARY"
 permissions:
   contents: read
 'on':
@@ -284,3 +511,19 @@ permissions:
         description: 'RustDesk public key (id_ed25519.pub only). Leave blank to use RUSTDESK_PUBLIC_KEY.'
         required: false
         type: string
+      publish:
+        description: 'Publish publicly on GitHub Releases after both builds succeed'
+        type: boolean
+        default: true
+      release_version:
+        description: 'Release version, e.g. 1.0.0 (blank uses 1.0.RUN_NUMBER)'
+        type: string
+        required: false
+      prerelease:
+        description: 'Publish as a pre-release without changing Latest'
+        type: boolean
+        default: false
+      reuse_run6:
+        description: 'Publish original run #6 without rebuilding (fixed 26.83.239.131, ignores IP and key inputs)'
+        type: boolean
+        default: false
