@@ -1,4 +1,4 @@
-name: BIT Remote Windows x64
+name: BIT Remote Windows x64 v3
 env:
   SCITER_RUST_VERSION: '1.75'
   RUST_VERSION: '1.75'
@@ -49,19 +49,37 @@ jobs:
       shell: python
       env:
         BIT_ROLE: ${{ matrix.role }}
-        RUSTDESK_PUBLIC_KEY: ${{ vars.RUSTDESK_PUBLIC_KEY }}
+        KEY_INPUT: ${{ inputs.public_key }}
+        KEY_VARIABLE: ${{ vars.RUSTDESK_PUBLIC_KEY }}
+        KEY_SECRET: ${{ secrets.RUSTDESK_PUBLIC_KEY }}
       run: |
         from pathlib import Path
         import base64,sys,os,json
         role={'Host':'incoming','Viewer':'outgoing'}[os.environ['BIT_ROLE']]
-        key=os.environ.get('RUSTDESK_PUBLIC_KEY','').strip()
-        if len(base64.b64decode(key,validate=True))!=32:
-            sys.exit('Set RUSTDESK_PUBLIC_KEY to the server id_ed25519.pub contents')
+        key=''
+        for source in ('KEY_INPUT','KEY_VARIABLE','KEY_SECRET'):
+            key=''.join(os.getenv(source,'').split()).lstrip(chr(0xfeff))
+            if key:
+                print('Using public key from '+source)
+                break
+        def fail(msg):
+            print('::error title=BIT Remote configuration::'+msg)
+            sys.exit(1)
+        if not key:
+            fail('Missing RUSTDESK_PUBLIC_KEY. Paste id_ed25519.pub contents into Run workflow or set a repository variable or secret.')
+        try:
+            raw=base64.b64decode(key,validate=True)
+        except ValueError:
+            fail('Invalid Base64. Copy the single line inside id_ed25519.pub without quotes or file path.')
+        if len(raw)!=32:
+            fail('Expected a 32-byte RustDesk public key. Verify id_ed25519.pub on your server.')
+        key=base64.b64encode(raw).decode('ascii')
         p=Path('libs/hbb_common/src/config.rs')
-        s=p.read_text()
+        if not p.is_file(): fail('Missing hbb_common submodule config.rs. Check recursive checkout.')
+        s=p.read_text(encoding='utf-8')
         def replace(a,b):
             global s
-            if s.count(a)!=1: raise ValueError('Unexpected upstream source: '+a)
+            if s.count(a)!=1: fail('Unexpected RustDesk source layout for '+a.split(':')[0])
             s=s.replace(a,b)
         def settings(name,values):
             prefix='pub static ref '+name+': RwLock<HashMap<String, String>> = '
@@ -72,7 +90,7 @@ jobs:
         settings('DEFAULT_SETTINGS',{'enable-clipboard':'Y','enable-file-transfer':'Y'})
         settings('DEFAULT_DISPLAY_SETTINGS',{'enable-file-copy-paste':'Y'})
         replace('&["rs-ny.rustdesk.com"]','&["26.83.239.131"]')
-        p.write_text(s)
+        p.write_text(s,encoding='utf-8')
     - name: Restore bridge files
       uses: actions/download-artifact@v4
       with:
@@ -228,3 +246,8 @@ permissions:
   contents: read
 'on':
   workflow_dispatch:
+    inputs:
+      public_key:
+        description: 'RustDesk public key (id_ed25519.pub only). Leave blank to use RUSTDESK_PUBLIC_KEY.'
+        required: false
+        type: string
