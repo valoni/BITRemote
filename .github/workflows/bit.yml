@@ -45,16 +45,34 @@ jobs:
         repository: rustdesk/rustdesk
         ref: 998b75856da4199ac009ce4135b4fba1b48099e6
         persist-credentials: false
-    - uses: actions/checkout@v4
-      with:
-        path: bit-ci
-        persist-credentials: false
-        repository: rustdesk/rustdesk
-        ref: 998b75856da4199ac009ce4135b4fba1b48099e6
     - name: Configure role and server
+      shell: python
       env:
+        BIT_ROLE: ${{ matrix.role }}
         RUSTDESK_PUBLIC_KEY: ${{ vars.RUSTDESK_PUBLIC_KEY }}
-      run: python bit-ci/configure.py ${{ matrix.role }}
+      run: |
+        from pathlib import Path
+        import base64,sys,os,json
+        role={'Host':'incoming','Viewer':'outgoing'}[os.environ['BIT_ROLE']]
+        key=os.environ.get('RUSTDESK_PUBLIC_KEY','').strip()
+        if len(base64.b64decode(key,validate=True))!=32:
+            sys.exit('Set RUSTDESK_PUBLIC_KEY to the server id_ed25519.pub contents')
+        p=Path('libs/hbb_common/src/config.rs')
+        s=p.read_text()
+        def replace(a,b):
+            global s
+            if s.count(a)!=1: raise ValueError('Unexpected upstream source: '+a)
+            s=s.replace(a,b)
+        def settings(name,values):
+            prefix='pub static ref '+name+': RwLock<HashMap<String, String>> = '
+            pairs=', '.join('('+json.dumps(k)+'.to_owned(), '+json.dumps(v)+'.to_owned())' for k,v in values.items())
+            replace(prefix+'Default::default();',prefix+'RwLock::new(HashMap::from(['+pairs+']));')
+        settings('HARD_SETTINGS',{'conn-type':role})
+        settings('OVERWRITE_SETTINGS',{'custom-rendezvous-server':'26.83.239.131:21116','relay-server':'26.83.239.131:21117','key':key})
+        settings('DEFAULT_SETTINGS',{'enable-clipboard':'Y','enable-file-transfer':'Y'})
+        settings('DEFAULT_DISPLAY_SETTINGS',{'enable-file-copy-paste':'Y'})
+        replace('&["rs-ny.rustdesk.com"]','&["26.83.239.131"]')
+        p.write_text(s)
     - name: Restore bridge files
       uses: actions/download-artifact@v4
       with:
