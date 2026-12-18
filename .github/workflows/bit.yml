@@ -1,4 +1,5 @@
-name: BIT Remote Windows x64 v3
+name: BIT Remote Windows x64 v5
+run-name: BIT Remote • ${{ inputs.server_ip }} • Run ${{ github.run_number }}
 env:
   SCITER_RUST_VERSION: '1.75'
   RUST_VERSION: '1.75'
@@ -49,6 +50,7 @@ jobs:
       shell: python
       env:
         BIT_ROLE: ${{ matrix.role }}
+        SERVER_IP: ${{ inputs.server_ip }}
         KEY_INPUT: ${{ inputs.public_key }}
         KEY_VARIABLE: ${{ vars.RUSTDESK_PUBLIC_KEY }}
         KEY_SECRET: ${{ secrets.RUSTDESK_PUBLIC_KEY }}
@@ -65,6 +67,12 @@ jobs:
         def fail(msg):
             print('::error title=BIT Remote configuration::'+msg)
             sys.exit(1)
+        from ipaddress import IPv4Address
+        try:
+            ip=str(IPv4Address(os.environ['SERVER_IP'].strip()))
+        except ValueError:
+            fail('Enter an IPv4 address without a port, protocol or path.')
+        print('Server IP: '+ip)
         if not key:
             fail('Missing RUSTDESK_PUBLIC_KEY. Paste id_ed25519.pub contents into Run workflow or set a repository variable or secret.')
         try:
@@ -86,10 +94,10 @@ jobs:
             pairs=', '.join('('+json.dumps(k)+'.to_owned(), '+json.dumps(v)+'.to_owned())' for k,v in values.items())
             replace(prefix+'Default::default();',prefix+'RwLock::new(HashMap::from(['+pairs+']));')
         settings('HARD_SETTINGS',{'conn-type':role})
-        settings('OVERWRITE_SETTINGS',{'custom-rendezvous-server':'26.83.239.131:21116','relay-server':'26.83.239.131:21117','key':key})
+        settings('OVERWRITE_SETTINGS',{'custom-rendezvous-server':ip+':21116','relay-server':ip+':21117','key':key})
         settings('DEFAULT_SETTINGS',{'enable-clipboard':'Y','enable-file-transfer':'Y'})
         settings('DEFAULT_DISPLAY_SETTINGS',{'enable-file-copy-paste':'Y'})
-        replace('&["rs-ny.rustdesk.com"]','&["26.83.239.131"]')
+        replace('&["rs-ny.rustdesk.com"]',f'&["{ip}"]')
         p.write_text(s,encoding='utf-8')
     - name: Restore bridge files
       uses: actions/download-artifact@v4
@@ -100,24 +108,44 @@ jobs:
       uses: KyleMayes/install-llvm-action@v1
       with:
         version: ${{ env.LLVM_VERSION }}
-    - name: Install flutter
-      uses: subosito/flutter-action@v2.12.0
-      with:
-        channel: stable
-        flutter-version: ${{ env.FLUTTER_VERSION }}
-    - name: Replace engine with rustdesk custom flutter engine
+    - name: Install Flutter SDK for Windows
+      shell: pwsh
       run: |
-        flutter doctor -v
-        flutter precache --windows
-        Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
-        Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
-        mv -Force windows-x64-release/*  C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
-    - name: Patch flutter
-      shell: bash
+        $ErrorActionPreference = 'Stop'
+        $sdk = Join-Path $env:RUNNER_TEMP "flutter-$env:FLUTTER_VERSION"
+        git -c core.longpaths=true clone --depth 1 --branch "$env:FLUTTER_VERSION" https://github.com/flutter/flutter.git "$sdk"
+        if ($LASTEXITCODE -ne 0) { throw 'Flutter SDK checkout failed' }
+        $bin = Join-Path $sdk 'bin'
+        $flutter = Join-Path $bin 'flutter.bat'
+        if (!(Test-Path -LiteralPath $flutter)) { throw "Missing $flutter" }
+        "FLUTTER_ROOT=$sdk" >> $env:GITHUB_ENV
+        $bin >> $env:GITHUB_PATH
+        $env:Path = "$bin;$env:Path"
+        & $flutter --version
+        if ($LASTEXITCODE -ne 0) { throw 'Flutter SDK initialization failed' }
+        & $flutter precache --windows
+        if ($LASTEXITCODE -ne 0) { throw 'Flutter Windows precache failed' }
+        (Join-Path $bin 'cache/dart-sdk/bin') >> $env:GITHUB_PATH
+    - name: Verify Flutter and install RustDesk engine
+      shell: pwsh
       run: |
-        cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))
-        cd $(dirname $(dirname $(which flutter)))
-        [[ "3.24.5" == ${{env.FLUTTER_VERSION}} ]] && git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+        $ErrorActionPreference = 'Stop'
+        $flutter = Join-Path $env:FLUTTER_ROOT 'bin/flutter.bat'
+        $resolved = (Get-Command flutter.bat -ErrorAction Stop).Source
+        if ($resolved -ne $flutter) { throw "Unexpected Flutter executable $resolved" }
+        & $flutter --version
+        if ($LASTEXITCODE -ne 0) { throw 'Flutter verification failed' }
+        $dest = Join-Path $env:FLUTTER_ROOT 'bin/cache/artifacts/engine/windows-x64-release'
+        $zip = Join-Path $env:RUNNER_TEMP 'windows-x64-release.zip'
+        Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile $zip
+        Expand-Archive -LiteralPath $zip -DestinationPath $dest -Force
+        if (!(Test-Path "$dest/flutter_windows.dll")) { throw 'Missing Windows Flutter engine' }
+    - name: Apply RustDesk Flutter patch
+      shell: pwsh
+      run: |
+        $patch = (Resolve-Path '.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff').Path
+        git -C "$env:FLUTTER_ROOT" apply --ignore-space-change "$patch"
+        if ($LASTEXITCODE -ne 0) { throw 'Flutter patch failed' }
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@v1
       with:
@@ -239,7 +267,7 @@ jobs:
         Get-FileHash SignOutput/* | ForEach-Object { "$($_.Hash)  $(Split-Path $_.Path -Leaf)" } | Set-Content SignOutput/SHA256.txt
     - uses: actions/upload-artifact@v4
       with:
-        name: BITRemote${{ matrix.role }}
+        name: BITRemote${{ matrix.role }}-${{ inputs.server_ip }}-run${{ github.run_number }}
         path: SignOutput/
         if-no-files-found: error
 permissions:
@@ -247,6 +275,11 @@ permissions:
 'on':
   workflow_dispatch:
     inputs:
+      server_ip:
+        description: 'RustDesk server IPv4 address (without port)'
+        required: true
+        type: string
+        default: '26.83.239.131'
       public_key:
         description: 'RustDesk public key (id_ed25519.pub only). Leave blank to use RUSTDESK_PUBLIC_KEY.'
         required: false
