@@ -1,4 +1,4 @@
-name: BIT Remote Windows x64 v12
+name: BIT Remote Windows x64 v13
 run-name: BIT Remote • ${{ inputs.server_ip }} • Run ${{ github.run_number }}
 env:
   SCITER_RUST_VERSION: '1.75'
@@ -380,6 +380,101 @@ jobs:
                       const Padding(padding: EdgeInsets.all(12),child: Text('Choose a computer from Connections or enter a Remote ID above.', textAlign: TextAlign.center)),
                     ])))),""")
             page.write_text(ui.replace(anchor,wrapper)+sidebar.replace('__SERVER__',ip),encoding='utf-8')
+    - name: Add Viewer stretch mode
+      if: matrix.role == 'Viewer'
+      shell: python
+      run: |
+        from pathlib import Path
+        root=Path('flutter/lib')
+        def patch(file,*changes):
+            p=root/file
+            s=p.read_text(encoding='utf8')
+            for a,b in changes:
+                if s.count(a)!=1: raise RuntimeError((file,a,s.count(a)))
+                s=s.replace(a,b)
+            p.write_text(s,encoding='utf8')
+        patch('models/model.dart',
+        ('class CanvasModel with ChangeNotifier {','''class CanvasModel with ChangeNotifier {
+          // Session-local option. Keep native session styles compatible with upstream.
+          bool bitStretch = true;
+          bool _bitApplied = false;
+          bool get bitActive => _bitApplied && _scale > 0 &&
+              size.width > 0 && size.height > 0 &&
+              getDisplayWidth() > 0 && getDisplayHeight() > 0;
+          double get bitX => bitActive ? size.width / (getDisplayWidth() * _scale) : 1.0;
+          double get bitY => bitActive ? size.height / (getDisplayHeight() * _scale) : 1.0;
+        '''),
+        ('''    final style = await bind.sessionGetViewStyle(sessionId: sessionId);
+            if (style == null)''','''    final saved = await bind.sessionGetViewStyle(sessionId: sessionId);
+            final style = bitStretch ? kRemoteViewStyleAdaptive : saved;
+            if (style == null)'''),
+        ('if (_lastViewStyle == viewStyle && style != kRemoteViewStyleCustom)', '''final changedStretch = _bitApplied != bitStretch;
+            _bitApplied = bitStretch;
+            if (!changedStretch && _lastViewStyle == viewStyle && style != kRemoteViewStyleCustom)'''))
+        patch('common/widgets/toolbar.dart',
+        ("""  final groupValue =
+              await bind.sessionGetViewStyle(sessionId: ffi.sessionId) ?? '';
+          void onChanged(String? value) async {
+            if (value == null) return;""","""  const stretch = 'bit-stretch';
+          final groupValue = ffi.canvasModel.bitStretch ? stretch :
+              (await bind.sessionGetViewStyle(sessionId: ffi.sessionId) ?? '');
+          void onChanged(String? value) async {
+            if (value == null) return;
+            ffi.canvasModel.bitStretch = value == stretch;
+            if (value == stretch) value = kRemoteViewStyleAdaptive;"""),
+        ('''        value: kRemoteViewStyleCustom,
+                groupValue: groupValue,
+                onChanged: onChanged)''','''        value: kRemoteViewStyleCustom,
+                groupValue: groupValue,
+                onChanged: onChanged),
+            TRadioMenu<String>(
+                child: const Text('Scale stretch'),
+                value: stretch,
+                groupValue: groupValue,
+                onChanged: onChanged)'''))
+        patch('desktop/pages/remote_page.dart',
+        ('''    paints.add(
+              Positioned(
+                top: 10,''','''    final canvas = _ffi.canvasModel;
+            final layers = Stack(children: paints);
+            paints = <Widget>[
+              Positioned.fill(child: ClipRect(child: AnimatedBuilder(
+                animation: canvas,
+                child: layers,
+                builder: (_, child) => Transform.scale(
+                  scaleX: canvas.bitX, scaleY: canvas.bitY,
+                  alignment: Alignment.center, child: child,
+                ),
+              ))),
+            ];
+            paints.add(
+              Positioned(
+                top: 10,'''),
+        ('''return Stack(
+              children: paints,''','''return Stack(
+              fit: StackFit.expand,
+              children: paints,'''))
+        patch('models/input_model.dart',
+        ('''    Rect? rect = ffiModel.rect;
+
+            if (isMove)''','''    Rect? rect = ffiModel.rect;
+            bool otherWindow = false;
+
+            if (isMove)'''),
+        ('''          canvas = coords.canvas;''','''          otherWindow = true;
+                  canvas = coords.canvas;'''),
+        ('''    x -= CanvasModel.leftToEdge;
+            if (isMove)''','''    x -= CanvasModel.leftToEdge;
+            final view = parent.target!.canvasModel;
+            if (!otherWindow && view.bitActive) {
+              // PointerEvent.position uses global logical pixels. Undo the centered
+              // paint transform before the normal canvas-to-remote conversion.
+              final cx = canvas.size.width / 2;
+              final cy = canvas.size.height / 2;
+              x = cx + (x - cx) / view.bitX;
+              y = cy + (y - cy) / view.bitY;
+            }
+            if (isMove)'''))
     - name: Add local Host password setup
       if: matrix.role == 'Host' && inputs.host_password_prompt
       shell: python
