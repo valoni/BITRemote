@@ -1,4 +1,4 @@
-name: BIT Remote Windows x64 v9
+name: BIT Remote Windows x64 v12
 run-name: BIT Remote • ${{ inputs.server_ip }} • Run ${{ github.run_number }}
 env:
   SCITER_RUST_VERSION: '1.75'
