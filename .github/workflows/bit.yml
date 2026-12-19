@@ -1,4 +1,4 @@
-name: BIT Remote Windows x64 v8
+name: BIT Remote Windows x64 v9
 run-name: BIT Remote • ${{ inputs.server_ip }} • Run ${{ github.run_number }}
 env:
   SCITER_RUST_VERSION: '1.75'
@@ -54,6 +54,8 @@ jobs:
       env:
         BIT_ROLE: ${{ matrix.role }}
         SERVER_IP: ${{ inputs.server_ip }}
+        API_PROTOCOL: ${{ inputs.api_protocol }}
+        API_PORT: ${{ inputs.api_port }}
         KEY_INPUT: ${{ inputs.public_key }}
         KEY_VARIABLE: ${{ vars.RUSTDESK_PUBLIC_KEY }}
         KEY_SECRET: ${{ secrets.RUSTDESK_PUBLIC_KEY }}
@@ -61,6 +63,10 @@ jobs:
         from pathlib import Path
         import base64,sys,os,json
         role={'Host':'incoming','Viewer':'outgoing'}[os.environ['BIT_ROLE']]
+        protocol=os.environ['API_PROTOCOL']
+        if protocol not in ('http','https'): sys.exit('Invalid protocol')
+        port=os.getenv('API_PORT','').strip() or ('8443' if protocol=='https' else '5088')
+        if not port.isascii() or not port.isdigit() or not 1<=int(port)<=65535: sys.exit('Invalid API port')
         key=''
         for source in ('KEY_INPUT','KEY_VARIABLE','KEY_SECRET'):
             key=''.join(os.getenv(source,'').split()).lstrip(chr(0xfeff))
@@ -147,6 +153,59 @@ jobs:
         }
 
         class _BitHostsState extends State<_BitHosts> {
+          static const api = '__API__';
+          Map<String,String> directory = {};
+          bool syncing = false;
+
+          Future<void> syncHosts() async {
+            String token = '';
+            final ok = await showDialog<bool>(context: context, builder: (d) => AlertDialog(
+              title: const Text('Load assigned hosts'),
+              content: Column(mainAxisSize: MainAxisSize.min, children: [
+                Text(api),
+                if (api.startsWith('http:')) const Text('HTTP requires a trusted encrypted VPN.'),
+                TextField(obscureText: true, enableSuggestions: false, autocorrect: false,
+                  decoration: const InputDecoration(labelText: 'Technician API token'),
+                  onChanged: (v) => token = v.trim()),
+              ]),
+              actions: [
+                TextButton(onPressed: () => Navigator.pop(d,false), child: const Text('Cancel')),
+                ElevatedButton(onPressed: () => Navigator.pop(d,true), child: const Text('Load')),
+              ]));
+            if (!mounted || ok != true) return;
+            setState(() { syncing = true; directory = {}; });
+            final client = bitio.HttpClient()..connectionTimeout = const Duration(seconds: 8);
+            client.findProxy = (_) => 'DIRECT';
+            String msg = 'Check the connection, certificate and API token.';
+            try {
+              if (!RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(token)) throw const FormatException();
+              final request = await client.getUrl(Uri.parse('$api/api/hosts'));
+              request.followRedirects = false;
+              request.headers.set('Authorization','Bearer $token');
+              final response = await request.close().timeout(const Duration(seconds: 15));
+              if (response.statusCode != 200) {
+                msg = 'Directory returned HTTP ${response.statusCode}';
+              } else {
+                final text = await response.transform(utf8.decoder).join().timeout(const Duration(seconds: 15));
+                final items = jsonDecode(text) as List;
+                final loaded = <String,String>{};
+                for (final item in items) {
+                  final id = item['id'] as String;
+                  if (RegExp(r'^[0-9]+$').hasMatch(id)) loaded[id] = item['name'] as String;
+                }
+                directory = loaded;
+                msg = 'Loaded ${loaded.length} assigned hosts';
+              }
+            } catch (_) {
+              // Never display credentials or raw transport errors.
+            } finally {
+              client.close(force: true);
+              if (mounted) {
+                setState(() { syncing = false; });
+                ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text(msg)));
+              }
+            }
+          }
           static const storage = 'bit-hosts-__SERVER__';
           Map<String,String> saved = {};
           String query = '';
@@ -216,6 +275,7 @@ jobs:
               Row(children: [
                 const SizedBox(width: 12),
                 const Expanded(child: Text('Connections', style: TextStyle(fontWeight: FontWeight.bold))),
+                IconButton(tooltip: 'Load assigned hosts', onPressed: syncing ? null : syncHosts, icon: const Icon(Icons.cloud_download_outlined)),
                 IconButton(tooltip: 'Add host', onPressed: () => edit(), icon: const Icon(Icons.add)),
               ]),
               Padding(padding: const EdgeInsets.symmetric(horizontal: 8), child: TextField(
@@ -225,6 +285,7 @@ jobs:
               Expanded(child: AnimatedBuilder(animation: gFFI.recentPeersModel, builder: (ctx, _) {
                 final hosts = Map<String,String>.fromEntries(saved.entries.toList()
                   ..sort((a,b) => a.value.toLowerCase().compareTo(b.value.toLowerCase())));
+                hosts.addAll(directory);
                 for (final peer in gFFI.recentPeersModel.peers) {
                   if (!RegExp(r'^[0-9]+$').hasMatch(peer.id)) continue;
                   hosts.putIfAbsent(peer.id, () => peer.alias.isNotEmpty ? peer.alias :
@@ -252,6 +313,8 @@ jobs:
           }
         }
         '''
+            sidebar=sidebar.replace('__API__',f'{protocol}://{ip}:{int(port)}')
+            ui="import 'dart:io' as bitio;\n"+ui
             page.write_text(ui.replace(anchor,wrapper)+sidebar.replace('__SERVER__',ip),encoding='utf-8')
     - name: Restore bridge files
       uses: actions/download-artifact@v4
@@ -511,6 +574,16 @@ permissions:
         required: true
         type: string
         default: '26.83.239.131'
+      api_protocol:
+        description: 'Directory API transport (HTTP only inside an encrypted VPN)'
+        type: choice
+        options: [http, https]
+        default: http
+        required: true
+      api_port:
+        description: 'Directory port (blank = HTTP 5088 or HTTPS 8443)'
+        type: string
+        required: false
       public_key:
         description: 'RustDesk public key (id_ed25519.pub only). Leave blank to use RUSTDESK_PUBLIC_KEY.'
         required: false
